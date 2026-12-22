@@ -6,7 +6,7 @@
 //! strict: anything the format does not allow is rejected, never interpreted.
 
 use std::fmt;
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io;
 use std::path::Path;
 
@@ -509,13 +509,7 @@ pub(crate) enum OnDiskError {
 
 impl OnDisk {
     pub(crate) fn open(path: &Path) -> Result<Self, OnDiskError> {
-        let file = File::open(path).map_err(OnDiskError::Io)?;
-        let meta = file.metadata().map_err(OnDiskError::Io)?;
-        // A device or directory has no fixed image to probe, whatever its
-        // header says.
-        if !meta.is_file() {
-            return Err(OnDiskError::Io(io::Error::other("not a regular file")));
-        }
+        let (file, meta) = open_regular(path).map_err(OnDiskError::Io)?;
         let mut head = [0u8; HEADER_LEN];
         match read_at(&file, &mut head, 0) {
             Ok(()) => {}
@@ -548,6 +542,24 @@ impl OnDisk {
         )?;
         Ok(all_set(&bits, probes))
     }
+}
+
+/// Open a regular file for reading, with the metadata of the very file opened.
+/// Anything else is refused: a device or directory has no fixed contents.
+///
+/// On Unix the path is also checked first, because merely opening a FIFO blocks
+/// until something writes to it, and opening a device can have side effects.
+pub(crate) fn open_regular(path: &Path) -> io::Result<(File, Metadata)> {
+    let irregular = || io::Error::other("not a regular file");
+    if cfg!(unix) && !std::fs::metadata(path)?.is_file() {
+        return Err(irregular());
+    }
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(irregular());
+    }
+    Ok((file, meta))
 }
 
 /// Fill `buf` from `offset`, without moving a cursor another thread may share.

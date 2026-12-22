@@ -3,7 +3,7 @@
 //! Every one of these is a way a bundle can be wrong. In all of them the
 //! required outcome is the same: nothing is skipped.
 
-#![allow(clippy::unwrap_used, clippy::panic)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::{Path, PathBuf};
 
@@ -738,4 +738,92 @@ fn a_directory_swapped_in_while_open_is_read_as_the_replacement() {
     std::fs::rename(&staged, &live).unwrap();
 
     assert_eq!(lk.decide(&Artifact::sha256(&digest(1))), Decision::KnownBad);
+}
+
+/// Opening a FIFO blocks until something writes to it, so one planted in a
+/// bundle would hang every decision. It is refused, like a directory.
+#[cfg(unix)]
+#[test]
+fn a_fifo_in_a_bundle_is_refused_not_waited_on() {
+    for victim in [MANIFEST_FILE, "sha256-bad.adbl"] {
+        let dir = tempfile::tempdir().unwrap();
+        publish(dir.path());
+        let path = dir.path().join(victim);
+        std::fs::remove_file(&path).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&path).status();
+        assert!(made.unwrap().success());
+
+        // Opened on a thread of its own, so a regression fails, not hangs.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let bundle = dir.path().to_owned();
+        std::thread::spawn(move || tx.send(Lookup::open(bundle, SCHEME).map(drop)));
+        let opened = rx.recv_timeout(std::time::Duration::from_secs(10));
+        let err = opened.expect("open blocked on a FIFO").unwrap_err();
+        assert!(
+            err.to_string().contains("not a regular file"),
+            "{victim}: {err}"
+        );
+    }
+}
+
+/// A replacement can match the old manifest's length, inode, and modification
+/// time: a reproducible archive fixes times, and a freed inode is reused. A
+/// revocation it carries must still take effect.
+#[cfg(unix)]
+#[test]
+fn a_replacement_with_the_same_length_and_time_is_noticed() {
+    let (live, next) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    publish_one(live.path(), Tier::Good, Record::sha256(digest(1)));
+    publish_one(next.path(), Tier::Bad, Record::sha256(digest(1)));
+    let manifest = live.path().join(MANIFEST_FILE);
+    let before = std::fs::metadata(&manifest).unwrap();
+    let lk = open(live.path());
+    assert!(lk.may_skip(&Artifact::sha256(&digest(1))));
+
+    for name in ["sha256-good.adbl", "sha256-bad.adbl"] {
+        std::fs::rename(next.path().join(name), live.path().join(name)).unwrap();
+    }
+    // Written in place to keep the inode, with the old time put back.
+    let text = std::fs::read(next.path().join(MANIFEST_FILE)).unwrap();
+    std::fs::write(&manifest, text).unwrap();
+    let file = std::fs::File::options().write(true).open(&manifest);
+    let file = file.unwrap();
+    file.set_modified(before.modified().unwrap()).unwrap();
+    let after = std::fs::metadata(&manifest).unwrap();
+    assert_eq!(after.len(), before.len());
+    assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+
+    assert_eq!(lk.decide(&Artifact::sha256(&digest(1))), Decision::KnownBad);
+}
+
+/// Errors are printed to terminals and logs. What a manifest says must not
+/// reach them as escape sequences, nor start a line that reads as another
+/// record.
+#[test]
+fn errors_do_not_carry_control_characters_from_a_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    publish(dir.path());
+    edit_manifest(dir.path(), |m| {
+        m.filter.get_mut("sha256-good").unwrap().file = "x\u{1b}[31m\nforged".to_owned();
+    });
+    let shown = Lookup::open(dir.path(), SCHEME).unwrap_err().to_string();
+    assert!(!shown.contains(char::is_control), "{shown:?}");
+
+    for text in [
+        // Escaped, so decoded into the error's message.
+        "schema = 2\n\"\\u001b[31m\\r\\nforged\" = 1\n",
+        // Raw, so quoted from the input.
+        "schema = 2\nx = \u{1b}[31m\r\n",
+    ] {
+        std::fs::write(dir.path().join(MANIFEST_FILE), text).unwrap();
+        let shown = Lookup::open(dir.path(), SCHEME).unwrap_err().to_string();
+        assert!(
+            !shown.contains(|c: char| c.is_control() && c != '\n'),
+            "{shown:?}"
+        );
+        assert!(
+            shown.lines().skip(1).all(|line| line.starts_with("  ")),
+            "{shown:?}"
+        );
+    }
 }

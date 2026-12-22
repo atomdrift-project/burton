@@ -350,24 +350,33 @@ impl Slot {
 
 /// What tells one manifest file from its replacement. A rename gives the path
 /// a new inode; an in-place rewrite a new length or modification time.
+///
+/// Those can all match by accident or design: a freed inode is reused, and an
+/// archive can fix both length and modification time. Missing a replacement
+/// means missing its revocations, so on Unix the change time counts too. The
+/// kernel sets it, and no call sets it back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileId {
     len: u64,
     modified: Option<SystemTime>,
     #[cfg(unix)]
     inode: (u64, u64),
+    /// Seconds and nanoseconds.
+    #[cfg(unix)]
+    changed: (i64, i64),
 }
 
 impl FileId {
     fn of(meta: &Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
         Self {
             len: meta.len(),
             modified: meta.modified().ok(),
             #[cfg(unix)]
-            inode: {
-                use std::os::unix::fs::MetadataExt;
-                (meta.dev(), meta.ino())
-            },
+            inode: (meta.dev(), meta.ino()),
+            #[cfg(unix)]
+            changed: (meta.ctime(), meta.ctime_nsec()),
         }
     }
 
@@ -717,10 +726,16 @@ pub enum OpenError {
 }
 
 impl fmt::Display for OpenError {
+    #[expect(
+        clippy::unnecessary_debug_formatting,
+        reason = "Path::display escapes nothing, and the name is untrusted"
+    )]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Manifest(err) => err.fmt(f),
-            Self::Io { path, source } => write!(f, "reading {}: {source}", path.display()),
+            // File names come from the manifest, which is untrusted, so they
+            // are quoted and escaped throughout.
+            Self::Io { path, source } => write!(f, "reading {path:?}: {source}"),
             Self::KeyScheme { expected, found } => write!(
                 f,
                 "bundle uses key scheme {found:?}, this build uses {expected:?}"
@@ -728,9 +743,9 @@ impl fmt::Display for OpenError {
             Self::Missing { stem } => write!(f, "manifest names no {stem} filter"),
             Self::UnknownFilter { stem } => write!(f, "manifest names unknown filter {stem:?}"),
             Self::UnsafePath { file } => write!(f, "{file:?} is not a bare file name"),
-            Self::Invalid { file, source } => write!(f, "{file}: {source}"),
+            Self::Invalid { file, source } => write!(f, "{file:?}: {source}"),
             Self::Mislabelled { file, claims } => {
-                write!(f, "{file} identifies itself as {claims}")
+                write!(f, "{file:?} identifies itself as {claims}")
             }
         }
     }

@@ -2,12 +2,14 @@
 //! bundle and opening one. Its format is specified in `FORMAT.md`.
 
 use std::collections::BTreeMap;
-use std::fmt;
-use std::fs::{File, Metadata};
+use std::fmt::{self, Write as _};
+use std::fs::Metadata;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+use crate::filter::open_regular;
 
 /// The file naming a bundle's contents. Read by [`crate::Lookup::open`].
 pub const MANIFEST_FILE: &str = "bloom.toml";
@@ -87,8 +89,7 @@ pub fn read_manifest(dir: impl AsRef<Path>) -> Result<Option<Manifest>, Manifest
 /// the very file read.
 pub(crate) fn load_manifest(dir: &Path) -> Result<(Manifest, Metadata), ManifestError> {
     let path = dir.join(MANIFEST_FILE);
-    let read = File::open(&path).and_then(|f| {
-        let meta = f.metadata()?;
+    let read = open_regular(&path).and_then(|(f, meta)| {
         let capacity = usize::try_from(meta.len().min(MAX_MANIFEST_LEN)).unwrap_or(0);
         let mut text = String::with_capacity(capacity);
         // One byte past the cap tells a manifest at the limit from one over
@@ -175,7 +176,20 @@ impl fmt::Display for ManifestError {
                 "{}: manifest is larger than {MAX_MANIFEST_LEN} bytes",
                 path.display()
             ),
-            Self::Parse { path, source } => write!(f, "parsing {}: {source}", path.display()),
+            // The parser quotes the manifest, which is untrusted: escape what
+            // could drive a terminal, and indent every line after the first
+            // so that none reads as a log record of its own.
+            Self::Parse { path, source } => {
+                write!(f, "parsing {}: ", path.display())?;
+                for c in source.to_string().trim_end().chars() {
+                    match c {
+                        '\n' => f.write_str("\n  ")?,
+                        c if c.is_control() => write!(f, "{}", c.escape_default())?,
+                        c => f.write_char(c)?,
+                    }
+                }
+                Ok(())
+            }
             Self::Schema { path, found } => write!(
                 f,
                 "{}: manifest schema {found}, this build reads {MANIFEST_SCHEMA}",

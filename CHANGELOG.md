@@ -31,7 +31,11 @@ Initial release, as 0.1.0.
 - Filters are sized to whole blocks, not powers of two, so they are as large
   as their keys need and no larger.
 - An open `Lookup` follows its bundle as it is replaced, and `Lookup::refresh`
-  reports why a replacement will not open.
+  reports why a replacement will not open. On Unix a replacement is noticed
+  even when its manifest has the old one's length, inode, and modification
+  time.
+- Only regular files are opened, so a FIFO in a bundle is refused rather than
+  waited on, and error messages escape what they quote from a manifest.
 
 ### Producing
 
